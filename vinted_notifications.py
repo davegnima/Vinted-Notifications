@@ -168,6 +168,38 @@ def check_refresh_delay(items_queue):
 SCRAPER_STALL_SECONDS = int(os.environ.get("SCRAPER_STALL_SECONDS", "600"))
 
 
+def _memoria_mb(pid):
+    """(Pss, Rss) in MB of a process read from /proc (Pss = its share of the pages it shares with the others); None if unreadable."""
+    try:
+        pss = rss = None
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    pss = int(line.split()[1]) / 1024
+                elif line.startswith("Rss:"):
+                    rss = int(line.split()[1]) / 1024
+        return pss, rss
+    except (OSError, ValueError):
+        return None
+
+
+def log_memoria():
+    """One line in the log with the memory of the main process and of every child (measure only, to see what grows)."""
+    parts = []
+    tot = 0.0
+    for pid, name in [(os.getpid(), "main")] + [
+        (p.pid, getattr(getattr(p, "_target", None), "__name__", p.name))
+        for p in multiprocessing.active_children()
+    ]:
+        m = _memoria_mb(pid)
+        if m and m[0] is not None:
+            tot += m[0]
+            parts.append(f"{name}:{pid}={m[0]:.0f}/{m[1]:.0f}")
+    logger.info(
+        f"MEMORIA | pss_tot={tot:.0f} MB | nome:pid=pss/rss MB | " + " ".join(parts)
+    )
+
+
 def check_scraper_heartbeat(items_queue):
     """Restart the scrape process if it has not shown a sign of life for SCRAPER_STALL_SECONDS (a hung request)."""
     if not scrapers_alive():
@@ -306,6 +338,12 @@ if __name__ == "__main__":
         seconds=5,
         args=[items_queue, telegram_queue, rss_queue],
         name="process_monitor",
+    )
+    monitor_scheduler.add_job(
+        log_memoria,
+        "interval",
+        seconds=int(os.environ.get("LOG_MEMORIA_SECONDS", "600") or 600),
+        name="log_memoria",
     )
     monitor_scheduler.start()
 
