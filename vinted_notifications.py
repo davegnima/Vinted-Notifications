@@ -28,38 +28,6 @@ else:
     # Running the migration here too covers the existing-db startup path.
     db.ensure_brand_column()
 
-
-def pulizia_ricerche_brand():
-    """Una tantum (8/12): toglie le ricerche dei brand che fanno solo rumore.
-
-    Si esegue una sola volta per istanza (flag in tabella parameters) e scrive
-    nel log ogni ricerca rimossa. Corrisponde al nome della ricerca, senza
-    distinguere maiuscole; il radar non ha questi brand e non perde nulla.
-    """
-    chiave = "pulizia_brand_20261208"
-    brand = (
-        "lanvin",
-        "barbour",
-        "parajumpers",
-        "dolce & gabbana",
-        "dolce&gabbana",
-        "dolce gabbana",
-    )
-    try:
-        if db.get_parameter(chiave) == "done":
-            return
-        for q in db.get_queries() or []:
-            nome = (q[3] or "").lower()
-            if any(b in nome for b in brand):
-                logger.info(f"Pulizia brand: rimossa ricerca {q[0]} '{q[3]}'")
-                db.remove_query_from_db(q[0])
-        db.set_parameter(chiave, "done")
-    except Exception as e:  # noqa: BLE001
-        logger.error(f"Pulizia ricerche brand fallita: {e}")
-
-
-pulizia_ricerche_brand()
-
 import core
 from rss_feed_plugin.rss_feed import rss_feed_process
 from web_ui_plugin.web_ui import web_ui_process
