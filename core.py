@@ -370,7 +370,16 @@ def process_items(queue, shard=0, shards=1):
     # for each keyword we parse data
     for query in all_queries:
         beat()
-        all_items = vinted.items.search(query[1], nbr_items=items_per_query)
+        try:
+            all_items = vinted.items.search(query[1], nbr_items=items_per_query)
+        except Exception as e:  # noqa: BLE001
+            # Un errore su una ricerca (es. 403 dopo i rinnovi del token) non deve
+            # fermare il giro: prima l'eccezione risaliva e le ricerche seguenti
+            # dello stesso processo non venivano mai lette finche' durava il blocco.
+            logger.warning(
+                f"Scrape failed for query {query[0]}: {type(e).__name__}: {e}"
+            )
+            continue
         # TEMP DIAGNOSTIC: `requester` is a module-level singleton (see
         # requester.py: "requester = Requester()" at import time), shared by
         # every Vinted()/Items() instance in this process. Its self.session
