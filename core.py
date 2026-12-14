@@ -48,11 +48,26 @@ def in_night_pause(now=None):
 
 # Heartbeat of the scraper (shared memory, created before the processes fork): the monitor restarts the scrape
 # process when it stops updating, e.g. a request that hangs forever (the job scheduler then skips every later run).
-HEARTBEAT = multiprocessing.Value("d", time.time())
+# Un battito per processo di scansione (SCRAPER_PROCESSES): con un battito solo, un processo bloccato
+# restava inosservato finche' un altro continuava a battere (14/12: 4 ricerche su 12 ferme per ore).
+MAX_SHARDS = 16
+HEARTBEATS = multiprocessing.Array("d", [time.time()] * MAX_SHARDS)
+
+# Ultima scansione riuscita (o tentata) di ogni ricerca, indicizzata per id (solo id < MAX_QUERY_ID).
+MAX_QUERY_ID = 4096
+LAST_SCAN = multiprocessing.Array("d", MAX_QUERY_ID)  # 0 = mai scansionata
 
 
-def beat():
-    HEARTBEAT.value = time.time()
+def beat(shard=0):
+    HEARTBEATS[min(shard, MAX_SHARDS - 1)] = time.time()
+
+
+def mark_scan(query_id):
+    try:
+        if 0 <= int(query_id) < MAX_QUERY_ID:
+            LAST_SCAN[int(query_id)] = time.time()
+    except (TypeError, ValueError):
+        pass
 
 
 # True while paused; starts True if the process is started inside the pause window.
@@ -346,7 +361,7 @@ def process_items(queue, shard=0, shards=1):
         None
     """
 
-    beat()
+    beat(shard)
     if in_night_pause():
         if not _pause_state["paused"]:
             logger.info("Night pause started: no requests to Vinted until it ends")
@@ -369,7 +384,7 @@ def process_items(queue, shard=0, shards=1):
 
     # for each keyword we parse data
     for query in all_queries:
-        beat()
+        beat(shard)
         try:
             all_items = vinted.items.search(query[1], nbr_items=items_per_query)
         except Exception as e:  # noqa: BLE001
@@ -379,7 +394,9 @@ def process_items(queue, shard=0, shards=1):
             logger.warning(
                 f"Scrape failed for query {query[0]}: {type(e).__name__}: {e}"
             )
+            mark_scan(query[0])
             continue
+        mark_scan(query[0])
         # TEMP DIAGNOSTIC: `requester` is a module-level singleton (see
         # requester.py: "requester = Requester()" at import time), shared by
         # every Vinted()/Items() instance in this process. Its self.session
