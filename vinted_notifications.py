@@ -2,6 +2,7 @@ import multiprocessing
 import os
 import time
 
+import requests
 from apscheduler.schedulers.background import BackgroundScheduler
 
 import db
@@ -201,23 +202,76 @@ def log_memoria():
 
 
 def check_scraper_heartbeat(items_queue):
-    """Restart the scrape process if it has not shown a sign of life for SCRAPER_STALL_SECONDS (a hung request)."""
+    """Restart the scrape processes if any of them has not shown a sign of life for SCRAPER_STALL_SECONDS (a hung request)."""
     if not scrapers_alive():
         return
-    stalled_for = time.time() - core.HEARTBEAT.value
+    now = time.time()
+    stalled_for = max(
+        now - core.HEARTBEATS[i] for i in range(min(SCRAPER_PROCESSES, core.MAX_SHARDS))
+    )
     if stalled_for < SCRAPER_STALL_SECONDS:
         return
     logger.error(
         f"Scrape process stalled for {int(stalled_for)} seconds: restarting it"
     )
-    core.beat()
+    for i in range(core.MAX_SHARDS):
+        core.beat(i)
     start_scrapers(items_queue)
+
+
+# Avviso Telegram se una ricerca non viene scansionata da piu' di QUERY_FERMA_SECONDS (durante la pausa notturna no).
+QUERY_FERMA_SECONDS = int(os.environ.get("QUERY_FERMA_SECONDS", "600"))
+_query_avvisate = {}
+
+
+def check_queries_fresh():
+    now = time.time()
+    if QUERY_FERMA_SECONDS <= 0 or core.in_night_pause():
+        # In pausa non si scansiona: riparte da zero al risveglio, niente falsi avvisi.
+        _query_avvisate.clear()
+        for i in range(core.MAX_QUERY_ID):
+            core.LAST_SCAN[i] = 0
+        return
+    ferme = []
+    for q in db.get_queries():
+        try:
+            qid = int(q[0])
+        except (TypeError, ValueError):
+            continue
+        if qid >= core.MAX_QUERY_ID:
+            continue
+        if core.LAST_SCAN[qid] == 0:
+            core.LAST_SCAN[qid] = now
+            continue
+        eta = now - core.LAST_SCAN[qid]
+        if eta < QUERY_FERMA_SECONDS:
+            _query_avvisate.pop(qid, None)
+        elif now - _query_avvisate.get(qid, 0) > 3600:
+            ferme.append((qid, int(eta / 60)))
+    if not ferme:
+        return
+    for qid, _ in ferme:
+        _query_avvisate[qid] = now
+    testo = "Ricerche ferme: " + ", ".join(f"{qid} ({m} min)" for qid, m in ferme)
+    logger.error(testo)
+    try:
+        token = db.get_parameter("telegram_token")
+        chat = db.get_parameter("telegram_chat_id")
+        if token and chat:
+            requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                data={"chat_id": str(chat), "text": "Tracker: " + testo},
+                timeout=10,
+            )
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"Avviso ricerche ferme non inviato: {type(e).__name__}")
 
 
 def monitor_processes(items_queue, telegram_queue, rss_queue):
     global telegram_process, rss_process
 
     check_scraper_heartbeat(items_queue)
+    check_queries_fresh()
 
     # Check if the query refresh delay has changed
     check_refresh_delay(items_queue)
