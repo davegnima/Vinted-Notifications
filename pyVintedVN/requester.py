@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import random
@@ -5,6 +6,11 @@ import sys
 
 import requests
 from requests.exceptions import HTTPError
+
+try:
+    from curl_cffi import requests as cffi_requests
+except ImportError:  # senza curl_cffi si resta su requests (impronta TLS di OpenSSL)
+    cffi_requests = None
 
 import db
 import proxies
@@ -47,12 +53,26 @@ class Requester:
         self.locale = "www.vinted.fr"
         self.VINTED_AUTH_URL = f"https://{self.locale}/"
         self.MAX_RETRIES = 3
-        self.session = requests.Session()
+        self.session = self._nuova_sessione()
         self.debug = debug
         self._refresh_headers()
 
         if self.debug:
             logger.debug(f"Using User-Agent: {self.HEADER['User-Agent']}")
+
+    @staticmethod
+    def _impronta():
+        """Profilo browser da imitare (env VINTED_IMPERSONATE, default chrome; vuoto = spento)."""
+        if cffi_requests is None:
+            return ""
+        return os.environ.get("VINTED_IMPERSONATE", "chrome").strip()
+
+    def _nuova_sessione(self):
+        """Sessione con impronta TLS/HTTP2 da browser vero, se disponibile."""
+        impronta = self._impronta()
+        if impronta:
+            return cffi_requests.Session(impersonate=impronta)
+        return requests.Session()
 
     def _refresh_headers(self):
         """
@@ -76,6 +96,9 @@ class Requester:
             "User-Agent": random.choice(user_agents) if user_agents else "Mozilla/5.0",
             **(default_headers or {}),
         }
+        if self._impronta():
+            # lo User-Agent lo mette il profilo browser: uno diverso non coinciderebbe con l'impronta TLS
+            self.HEADER.pop("User-Agent", None)
         self.session.headers.update(self.HEADER)
 
     def set_locale(self, locale):
@@ -170,8 +193,8 @@ class Requester:
         new_session = False
         while tried < self.MAX_RETRIES:
             tried += 1
-            with self.session.get(
-                url, params=params, headers=self._auth_headers()
+            with contextlib.closing(
+                self.session.get(url, params=params, headers=self._auth_headers())
             ) as response:
                 if response.status_code == 200:
                     return response
@@ -194,7 +217,7 @@ class Requester:
                         )
 
                         new_session = True
-                        self.session = requests.Session()
+                        self.session = self._nuova_sessione()
                         self._refresh_headers()
                         # proxy
                         proxy_configured = proxies.configure_proxy(self.session)
@@ -243,7 +266,7 @@ class Requester:
         www host, which hands back both `access_token_web` (the API bearer token)
         and `anon_id`. HEAD is enough and avoids downloading the ~2MB homepage.
         """
-        self.session.cookies.clear_session_cookies()
+        self.session.cookies.clear()
         try:
             self.session.head(self.VINTED_AUTH_URL)
             if not self.session.cookies.get("access_token_web"):
