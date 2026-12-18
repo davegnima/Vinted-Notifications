@@ -1,5 +1,6 @@
 python-telegram-bot[job-queue]>=21.6
 requests
+curl_cffi
 apscheduler>=3.10.0
 feedgen
 flask
