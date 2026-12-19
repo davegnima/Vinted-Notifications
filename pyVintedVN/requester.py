@@ -2,7 +2,10 @@ import contextlib
 import json
 import os
 import random
+import re
 import sys
+import threading
+import time
 
 import requests
 from requests.exceptions import HTTPError
@@ -22,6 +25,41 @@ from pyVintedVN.settings import Urls
 
 # Get logger for this module
 logger = get_logger(__name__)
+
+
+# Esiti per proxy (solo misura): ip:porta senza credenziali -> {codice: conteggio}.
+# Ogni PROXY_ESITI_INTERVALLO secondi il processo scrive una riga riassuntiva.
+PROXY_ESITI_INTERVALLO = int(os.environ.get("PROXY_ESITI_INTERVALLO", "600"))
+_esiti_proxy = {}
+_esiti_lock = threading.Lock()
+_esiti_ultimo_log = time.monotonic()
+
+
+def _chiave_proxy(proxy_dict):
+    """ip:porta del proxy in uso ('diretto' senza proxy), mai le credenziali."""
+    url = (proxy_dict or {}).get("https") or (proxy_dict or {}).get("http") or ""
+    m = re.search(r"@([^/@]+)$", url) or re.search(r"//([^/@]+)$", url)
+    return m.group(1) if m else "diretto"
+
+
+def _registra_esito(proxy_dict, codice):
+    """Conta l'esito di una richiesta e ogni tanto scrive il riepilogo PROXY ESITI."""
+    global _esiti_ultimo_log
+    with _esiti_lock:
+        riga = _esiti_proxy.setdefault(_chiave_proxy(proxy_dict), {})
+        riga[codice] = riga.get(codice, 0) + 1
+        if time.monotonic() - _esiti_ultimo_log < PROXY_ESITI_INTERVALLO:
+            return
+        _esiti_ultimo_log = time.monotonic()
+        dati = dict(_esiti_proxy)
+        _esiti_proxy.clear()
+    pezzi = []
+    for chiave, esiti in sorted(dati.items(), key=lambda kv: -sum(kv[1].values())):
+        tot = sum(esiti.values())
+        ok = esiti.get("200", 0)
+        dettaglio = ",".join(f"{c}:{n}" for c, n in sorted(esiti.items()))
+        pezzi.append(f"{chiave} tot={tot} ok={ok} ({dettaglio})")
+    logger.info(f"PROXY ESITI | proxy={len(dati)} | " + " | ".join(pezzi))
 
 
 class Requester:
@@ -193,9 +231,15 @@ class Requester:
         new_session = False
         while tried < self.MAX_RETRIES:
             tried += 1
-            with contextlib.closing(
-                self.session.get(url, params=params, headers=self._auth_headers())
-            ) as response:
+            try:
+                risposta = self.session.get(
+                    url, params=params, headers=self._auth_headers()
+                )
+            except Exception as errore:
+                _registra_esito(self.session.proxies, type(errore).__name__)
+                raise
+            _registra_esito(self.session.proxies, str(risposta.status_code))
+            with contextlib.closing(risposta) as response:
                 if response.status_code == 200:
                     return response
                 elif response.status_code in (401, 403) and tried < self.MAX_RETRIES:
